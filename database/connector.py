@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # encoding: utf-8
 
-from peewee import InterfaceError, SENTINEL  # type: ignore
+from peewee import InterfaceError  # type: ignore
 from peewee import SqliteDatabase, MySQLDatabase, PostgresqlDatabase
 from playhouse.shortcuts import ReconnectMixin  # type: ignore
 from playhouse.pool import (
@@ -12,33 +12,44 @@ from playhouse.pool import (
 
 
 class ReconnectMixinNew(ReconnectMixin):
-    def execute_sql(self, sql, params=None, commit=SENTINEL):
+    # *args/**kwargs passthrough: peewee's execute_sql signature varies across
+    # versions (older 4.x is (sql, params); newer releases add `commit`).
+    # Forwarding extras keeps this override compatible with either signature.
+    def execute_sql(self, sql, params=None, *args, **kwargs):
         try:
-            return super(ReconnectMixin, self).execute_sql(sql, params, commit)
+            return super(ReconnectMixin, self).execute_sql(
+                sql, params, *args, **kwargs
+            )
         except Exception as exc:
-            exc_class = type(exc)
+            # Never reconnect silently inside an open transaction: close()
+            # is forbidden mid-transaction and replaying this statement on a
+            # fresh connection would drop the surrounding transaction's other
+            # writes. Surface the original error so the caller rolls back.
+            if self.in_transaction():
+                raise exc
 
-            # Check if this exception type is a reconnectable error
-            is_reconnectable = False
+            exc_class = type(exc)
+            if (
+                exc_class not in self._reconnect_errors
+                and exc_class is not InterfaceError
+            ):
+                raise exc
+
             if exc_class in self._reconnect_errors:
-                # Check if the error message matches any known fragment
                 exc_repr = str(exc).lower()
                 for err_fragment in self._reconnect_errors[exc_class]:
                     if err_fragment in exc_repr:
-                        is_reconnectable = True
                         break
-            elif exc_class is InterfaceError:
-                # InterfaceError is always reconnectable
-                is_reconnectable = True
-
-            if not is_reconnectable:
-                raise exc
+                else:
+                    raise exc
 
             if not self.is_closed():
                 self.close()
                 self.connect()
 
-            return super(ReconnectMixin, self).execute_sql(sql, params, commit)
+            return super(ReconnectMixin, self).execute_sql(
+                sql, params, *args, **kwargs
+            )
 
 
 class ReconnectSqliteDatabase(ReconnectMixinNew, SqliteDatabase):

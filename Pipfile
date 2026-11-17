@@ -4,27 +4,34 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
-peewee = "*"
-pymysql = "*"
-psycopg2 = "*"
-fastapi = "*"
-uvicorn = "*"
-python-dotenv = "*"
-cryptography = "*"
-pyjwt = "*"
-redis = "*"
-captcha = "*"
-pydantic = "*"
-pydantic-settings = "*"
-playhouse = "*"
-bcrypt = "*"
+# Pinned to versions installed & verified in the dev environment (2026-11-17).
+peewee = "==4.2.2"
+pymysql = "==1.2.0"
+# psycopg2 source package needs pg_config/build tools; binary wheel is the
+# Windows-friendly distribution. Ships the same psycopg2 module.
+psycopg2-binary = "==2.9.11"
+fastapi = "==0.139.0"
+uvicorn = "==0.52.4"
+python-dotenv = "==1.2.2"
+cryptography = "==49.0.0"
+pyjwt = "==2.13.0"
+redis = "==8.0.1"
+captcha = "==0.7.1"
+pydantic = "==2.12.5"
+pydantic-settings = "==2.14.2"
+bcrypt = "==5.0.0"
+
+# NOTE: `playhouse` is NOT a separate dependency. It ships inside peewee.
+# The PyPI package named "playhouse" (0.1.0) is an unrelated third-party
+# package and must not be installed. Import playhouse.* after installing
+# peewee, e.g. `from playhouse.pool import PooledMySQLDatabase`.
 
 
 [dev-packages]
-pytest = "*"
-black = "*"
-flake8 = "*"
-mypy = "*"
+pytest = "==9.1.1"
+black = "==26.1.0"
+flake8 = "==7.3.0"
+mypy = "==1.19.1"
 
 [requires]
 python_version = "3.11"
