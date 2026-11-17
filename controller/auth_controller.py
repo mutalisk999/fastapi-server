@@ -27,7 +27,8 @@ async def login(request: Request, login_data: LoginRequest):
 
 
 @auth_router.post("/refresh")
-async def refresh_token(token_data: RefreshTokenRequest):
+@rate_limit(max_requests=10, window_seconds=60)
+async def refresh_token(request: Request, token_data: RefreshTokenRequest):
     """Refresh token"""
     try:
         new_token_info = auth_service.refresh_token(token_data.token)
@@ -41,7 +42,11 @@ async def refresh_token(token_data: RefreshTokenRequest):
 
 
 @auth_router.post("/logout")
-async def logout(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
+@rate_limit(max_requests=10, window_seconds=60)
+async def logout(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+):
     """Logout - revoke token"""
     if credentials is None:
         raise HTTPException(status_code=401, detail="Not authenticated")

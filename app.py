@@ -5,7 +5,9 @@ import weakref
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, APIRouter, Depends, HTTPException
+from fastapi.exception_handlers import http_exception_handler as default_http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -152,19 +154,43 @@ async def lifespan(app: FastAPI):
             logger.error(f"Error closing Redis connections during shutdown: {e}")
 
 
+async def _log_http_exception(request: Request, exc: HTTPException) -> None:
+    """Log HTTPException(>=500) with the ORIGINAL traceback.
+
+    Controllers convert unexpected errors to HTTPException(500) inside their
+    own `except` blocks, which makes `raise HTTPException(...)` the outermost
+    frame. Without exc_info (the original cause), the traceback would be
+    lost and production 500s would be undebuggable.
+    """
+    logger.error(
+        f"{request.method} {request.url.path} -> {exc.status_code}: {exc.detail}",
+        exc_info=exc.__context__,
+    )
+
+
+async def http_exception_logger_handler(request: Request, exc: HTTPException):
+    """Exception HANDLER for HTTPException(>=500) that logs, then defers the
+    actual response to FastAPI's default handler.
+
+    This must be an exception HANDLER (app.exception_handler), NOT a
+    middleware branch: Starlette's ExceptionMiddleware sits INSIDE all user
+    middleware and converts HTTPException to a response before user
+    middleware can see it — a middleware `except HTTPException` never fires
+    (verified against fastapi 0.139.0). Handlers run inside that layer,
+    where the exception is still alive.
+
+    Responses are behaviorally identical to FastAPI's default (same JSON
+    body, status code, and headers) — only the logging is added.
+    """
+    if exc.status_code >= 500:
+        await _log_http_exception(request, exc)
+    return await default_http_exception_handler(request, exc)
+
+
 async def error_handler_middleware(request: Request, call_next):
     try:
         response = await call_next(request)
         return response
-    except HTTPException as e:
-        # Controllers convert unexpected errors to HTTPException(500) inside
-        # `except` blocks; without this log the traceback would be lost.
-        if e.status_code >= 500:
-            logger.error(
-                f"{request.method} {request.url.path} -> {e.status_code}: {e.detail}",
-                exc_info=e.__context__,
-            )
-        return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
     except Exception as e:
         logger.exception(
             f"Unhandled exception on {request.method} {request.url.path}: {e}"
@@ -258,6 +284,18 @@ class Application(object):
         api_router.include_router(prefix="/users", router=user_router, tags=["users"])
         api_router.include_router(prefix="/auth", router=auth_router, tags=["auth"])
         app.include_router(prefix="/api", router=api_router, dependencies=[Depends(get_db)])
+        # Log HTTPException(>=500) with the original traceback (controllers
+        # convert unexpected errors to HTTPException inside `except` blocks,
+        # so the cause must be recovered from __context__). Registered as an
+        # exception HANDLER — see http_exception_logger_handler for why this
+        # cannot be done in middleware. Replaces FastAPI's default handler;
+        # responses stay identical. Registered under BOTH classes: FastAPI
+        # registers its default under starlette.exceptions.HTTPException
+        # (which our own registration there replaces), while this app's
+        # code and dependencies raise fastapi.HTTPException — the MRO lookup
+        # must find the logging handler for either.
+        app.exception_handler(HTTPException)(http_exception_logger_handler)
+        app.exception_handler(StarletteHTTPException)(http_exception_logger_handler)
         # Only the error handler middleware is needed: the per-request DB
         # connection lifecycle AND the stray-transaction rollback both live
         # in the get_db dependency (see above).
