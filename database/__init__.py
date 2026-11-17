@@ -4,7 +4,6 @@
 import contextvars
 
 from peewee import *
-from utils.logger import logger
 
 database_proxy = DatabaseProxy()
 

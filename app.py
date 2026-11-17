@@ -94,8 +94,13 @@ async def get_db():
                         except Exception:
                             pass
                     database_proxy.close()
-            except Exception:
-                pass
+            except Exception as e:
+                # A failing close() means this pool slot is never returned;
+                # surface it instead of leaking silently.
+                logger.error(
+                    f"Failed to release DB connection in get_db teardown "
+                    f"({type(e).__name__}: {e})"
+                )
     finally:
         if sem is not None:
             sem.release()
@@ -255,9 +260,12 @@ class Application(object):
         app.include_router(prefix="/api", router=api_router, dependencies=[Depends(get_db)])
         # Only the error handler middleware is needed: the per-request DB
         # connection lifecycle AND the stray-transaction rollback both live
-        # in the get_db dependency (see above). Last-registered middleware
-        # runs outermost in Starlette, so register it LAST to sit outside
-        # CORS and see exceptions from everything inner.
+        # in the get_db dependency (see above).
+        # Middleware order (outer → inner): CORS → error_handler. Both
+        # registration calls insert at index 0 in Starlette, so CORS (added
+        # last) ends up outermost: a route exception is first converted to a
+        # JSON response by error_handler, then gets CORS headers from CORS.
+        # That keeps error responses usable from allowed browser origins.
         app.middleware("http")(error_handler_middleware)
         app.add_middleware(
             CORSMiddleware,
