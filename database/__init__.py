@@ -4,6 +4,7 @@
 import contextvars
 
 from peewee import *
+from utils.logger import logger
 
 database_proxy = DatabaseProxy()
 
@@ -94,3 +95,19 @@ class ContextVarConnectionState(object):
 
     def set_connection(self, conn):
         self._data().set_connection(conn)
+
+
+def shutdown_database():
+    """Close every connection owned by the database at process shutdown.
+
+    For playhouse pooled databases close_all() closes both idle and in-use
+    connections; for a plain database it falls back to closing this thread's
+    connection.
+    """
+    db_obj = getattr(database_proxy, "obj", None)
+    if db_obj is None:
+        return
+    if hasattr(db_obj, "close_all"):  # playhouse PooledDatabase
+        db_obj.close_all()
+    elif not db_obj.is_closed():
+        db_obj.close()

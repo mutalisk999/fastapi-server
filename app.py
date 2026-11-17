@@ -2,6 +2,7 @@
 # encoding: utf-8
 import asyncio
 import weakref
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, APIRouter, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,8 +15,9 @@ from typing import Union, Optional
 from controller import mock_router
 from controller.user_controller import user_router
 from controller.auth_controller import auth_router
-from database import database_proxy, ContextVarConnectionState
+from database import database_proxy, ContextVarConnectionState, shutdown_database
 from database.connector import ReconnectMySQLDatabase, ReconnectPooledMySQLDatabase
+from thread_task import thread_manager
 from utils.authentication import auth_handler
 from utils.crypto_tools import AesGcm
 from utils.logger import init_logger, logger
@@ -99,6 +101,52 @@ async def get_db():
             sem.release()
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: cap the sync-request threadpool below the DB connection pool
+    # size. Sync endpoints each hold one pooled DB connection for the duration
+    # of the request. Capping concurrent sync requests below
+    # DATABASE_POOL_SIZE (minus background threads and a margin) means the
+    # pool can never be exhausted: excess requests queue instead of failing
+    # with playhouse MaxConnectionsExceeded. (The per-request get_db
+    # semaphore is the primary gate; this aligns anyio's threadpool with it.)
+    import anyio
+
+    capacity = _max_concurrent_db_requests(Application.setting.DATABASE_POOL_SIZE)
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    # Newer anyio renamed total_tokens -> capacity; older versions
+    # (as shipped in some venvs) only have total_tokens.
+    attr = "capacity" if hasattr(limiter, "capacity") else "total_tokens"
+    setattr(limiter, attr, capacity)
+    logger.info(
+        f"Sync threadpool capacity set to {capacity} "
+        f"(db pool: {Application.setting.DATABASE_POOL_SIZE}, "
+        f"background threads: {BACKGROUND_THREAD_COUNT})"
+    )
+
+    yield
+
+    # Graceful shutdown: tell background threads to stop and wait for them.
+    # Runs via uvicorn's lifespan when the server stops (Ctrl+C / SIGTERM).
+    Application.global_stop = True
+    try:
+        await asyncio.to_thread(thread_manager.stop_all_threads)
+    except Exception as e:
+        logger.error(f"Error stopping threads during shutdown: {e}")
+    # Drain the database connection pool (closes idle and in-use connections).
+    # Wrapped in to_thread because closing sockets is blocking network I/O.
+    try:
+        await asyncio.to_thread(shutdown_database)
+    except Exception as e:
+        logger.error(f"Error closing database connections during shutdown: {e}")
+    # Disconnect all pooled Redis connections.
+    if Application.redis_client is not None:
+        try:
+            await asyncio.to_thread(Application.redis_client.client_pool.disconnect)
+        except Exception as e:
+            logger.error(f"Error closing Redis connections during shutdown: {e}")
+
+
 async def error_handler_middleware(request: Request, call_next):
     try:
         response = await call_next(request)
@@ -136,11 +184,35 @@ class Application(object):
             url=setting.REDIS_URL, max_connections=10
         )
 
-        aes_gcm = AesGcm(Application.config_pass.encode("ascii"))
-        database_pass = aes_gcm.decrypt(setting.DATABASE_PASS)
+        aes_gcm = AesGcm(Application.config_pass.encode("utf-8"))
 
-        jwt_secret = aes_gcm.decrypt(setting.JWT_SECRET)
+        # Validate required secrets before decrypting, so a missing or non-hex
+        # value fails startup with a clear message instead of a cryptic error.
+        if not setting.DATABASE_PASS:
+            raise ValueError("DATABASE_PASS is not set in the environment")
+        if not setting.JWT_SECRET:
+            raise ValueError("JWT_SECRET is not set in the environment")
+        try:
+            database_pass = aes_gcm.decrypt(setting.DATABASE_PASS)
+        except Exception as e:
+            # Includes ValueError (bad hex) and cryptography InvalidTag (wrong
+            # config password) - fail startup with a clear, actionable message.
+            raise ValueError(
+                "Cannot decrypt DATABASE_PASS - check the config password and "
+                f"that the env value is AES-256-GCM encrypted hex. ({type(e).__name__}: {e})"
+            )
+        try:
+            jwt_secret = aes_gcm.decrypt(setting.JWT_SECRET)
+        except Exception as e:
+            raise ValueError(
+                "Cannot decrypt JWT_SECRET - check the config password and "
+                f"that the env value is AES-256-GCM encrypted hex. ({type(e).__name__}: {e})"
+            )
         auth_handler.initialize(jwt_secret)
+        if len(jwt_secret.encode("utf-8")) < 32:
+            logger.warning(
+                "JWT_SECRET is shorter than 32 bytes - HMAC-SHA256 keys should be at least 32 bytes."
+            )
 
         if setting.DATABASE_POOL_SIZE <= 1:
             db = ReconnectMySQLDatabase(
@@ -175,12 +247,18 @@ class Application(object):
             db_pool._state = ContextVarConnectionState()
             database_proxy.initialize(db_pool)
 
-        app = FastAPI()
+        app = FastAPI(lifespan=lifespan)
         api_router = APIRouter()
         api_router.include_router(prefix="/mock", router=mock_router, tags=["mock"])
         api_router.include_router(prefix="/users", router=user_router, tags=["users"])
         api_router.include_router(prefix="/auth", router=auth_router, tags=["auth"])
         app.include_router(prefix="/api", router=api_router, dependencies=[Depends(get_db)])
+        # Only the error handler middleware is needed: the per-request DB
+        # connection lifecycle AND the stray-transaction rollback both live
+        # in the get_db dependency (see above). Last-registered middleware
+        # runs outermost in Starlette, so register it LAST to sit outside
+        # CORS and see exceptions from everything inner.
+        app.middleware("http")(error_handler_middleware)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=setting.CORS_ORIGINS,
@@ -188,41 +266,12 @@ class Application(object):
             allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
             allow_headers=["Content-Type", "Authorization"],
         )
-        # Only the error handler middleware is needed: the per-request DB
-        # connection lifecycle AND the stray-transaction rollback both live
-        # in the get_db dependency (see above). Last-registered middleware
-        # runs outermost in Starlette, so register it LAST to sit outside
-        # CORS and see exceptions from everything inner.
-        app.middleware("http")(error_handler_middleware)
 
         # Per-request DB connection gate: see get_db()
         global _db_semaphore_capacity
         _db_semaphore_capacity = _max_concurrent_db_requests(
             setting.DATABASE_POOL_SIZE
         )
-
-        @app.on_event("startup")
-        async def align_threadpool_with_db_pool():
-            """Cap the sync-request threadpool below the DB connection pool size.
-
-            Sync endpoints each hold one pooled DB connection for the duration
-            of the request. Capping concurrent sync requests below
-            DATABASE_POOL_SIZE (minus background threads and a margin) means
-            the pool can never be exhausted: excess requests queue instead of
-            failing with playhouse MaxConnectionsExceeded.
-            """
-            import anyio
-
-            capacity = _max_concurrent_db_requests(setting.DATABASE_POOL_SIZE)
-            limiter = anyio.to_thread.current_default_thread_limiter()
-            # Newer anyio renamed total_tokens -> capacity; older versions
-            # (as shipped in some venvs) only have total_tokens.
-            attr = "capacity" if hasattr(limiter, "capacity") else "total_tokens"
-            setattr(limiter, attr, capacity)
-            logger.info(
-                f"Sync threadpool capacity set to {capacity} "
-                f"(db pool: {setting.DATABASE_POOL_SIZE}, background threads: {BACKGROUND_THREAD_COUNT})"
-            )
 
         # Reinitialize logger with config parameters
         init_logger()

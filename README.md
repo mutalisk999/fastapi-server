@@ -33,7 +33,8 @@ fastapi-server/
 ├── .env.dev            # Development environment variables
 ├── .env.testing        # Testing environment variables
 ├── .env.prod           # Production environment variables
-├── requirements.txt    # Python dependencies
+├── Pipfile             # Python dependencies (Pipenv)
+├── Pipfile.lock        # Locked dependency versions
 ├── api_server.py       # Application entry point
 └── app.py              # Application initialization, middleware, routing
 ```
@@ -54,9 +55,11 @@ fastapi-server/
    cd fastapi-server
    ```
 
-2. **Install dependencies**:
+2. **Install dependencies** (with [Pipenv](https://pipenv.pypa.io/)):
    ```bash
-   pip install -r requirements.txt
+   pip install pipenv
+   pipenv install            # production dependencies
+   pipenv install --dev      # development dependencies (pytest, black, flake8, mypy)
    ```
 
 3. **Encrypt sensitive configuration values**:
@@ -110,9 +113,13 @@ fastapi-server/
 
 5. **Run the application**:
    ```bash
-   python api_server.py
+   pipenv run python api_server.py
    ```
    You will be prompted to enter the config password for decrypting sensitive information (JWT_SECRET, DATABASE_PASS).
+   For non-interactive environments (systemd, Docker, CI), set the password via the `CONFIG_PASS` environment variable instead:
+   ```bash
+   CONFIG_PASS=your_password pipenv run python api_server.py
+   ```
 
 ## API Endpoints
 
@@ -136,6 +143,11 @@ POST /api/auth/login
   "username": "admin",
   "password": "admin123"
 }
+```
+> **Note**: `admin/admin123` is a **development-only** mock credential. It is
+> accepted only while `MOCK_AUTH_ENABLED=true` (the default in dev/testing).
+> The production config forces `MOCK_AUTH_ENABLED=false`, which rejects all
+> logins until a real user store is wired in.
 
 Response:
 {
@@ -187,6 +199,8 @@ Custom `ReconnectMixinNew` wraps Peewee database drivers to automatically reconn
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
+| USE_CONFIG | string | development | Environment selector (`development`/`testing`/`production`) |
+| CONFIG_PASS | string | - | Config password for decrypting secrets (env var, overrides interactive prompt) |
 | JWT_SECRET | string | - | JWT signing secret (encrypted) |
 | DATABASE_USER | string | - | Database username |
 | DATABASE_PASS | string | - | Database password (encrypted) |
@@ -215,11 +229,12 @@ Custom `ReconnectMixinNew` wraps Peewee database drivers to automatically reconn
 ### Specifying Environment
 
 ```bash
-USE_CONFIG=production python api_server.py
+USE_CONFIG=production pipenv run python api_server.py
 ```
 
 ## Security Considerations
 
+- The `admin/admin123` login is a **dev-only mock**; production sets `MOCK_AUTH_ENABLED=false` and rejects all logins until a real user store exists
 - All sensitive configuration values should be encrypted before storing in `.env` files
 - The config password is entered at runtime and never stored
 - JWT tokens expire after 7 days by default
