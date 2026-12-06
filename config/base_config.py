@@ -28,6 +28,15 @@ class BaseConfig(BaseSettings):
     SERVER_HOST: str = "0.0.0.0"
     SERVER_PORT: int = 7788
 
+    # Rate limiting: number of trusted reverse-proxy hops in front of the app.
+    # 0 (default) = the app is directly exposed; only the transport peer is
+    # trusted and X-Forwarded-For is ignored (a direct client can forge it).
+    # N > 0 = the app sits behind N trusted proxies; the client IP is taken as
+    # the Nth entry from the right of X-Forwarded-For. Set this to EXACTLY the
+    # number of proxies you control, no more: an overestimate trusts a
+    # client-supplied hop. See utils.rate_limit._client_ip.
+    RATE_LIMIT_TRUSTED_PROXY_HOPS: int = 0
+
     # Mock authentication (dev/testing only). When False, the login endpoint
     # rejects all users until a real user store is wired in.
     MOCK_AUTH_ENABLED: bool = True
