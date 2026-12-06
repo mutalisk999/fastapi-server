@@ -20,6 +20,7 @@ captcha = "==0.7.1"
 pydantic = "==2.12.5"
 pydantic-settings = "==2.14.2"
 bcrypt = "==5.0.0"
+etcd3-py = "==0.1.6"
 
 # NOTE: `playhouse` is NOT a separate dependency. It ships inside peewee.
 # The PyPI package named "playhouse" (0.1.0) is an unrelated third-party

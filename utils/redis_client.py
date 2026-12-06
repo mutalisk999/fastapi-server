@@ -17,30 +17,114 @@ end
 return count
 """
 
+def _parse_host_port_list(spec: Optional[str]):
+    """Parse "host:port,host:port" into [(host, port), ...]. None/empty -> [].
+
+    An entry without a colon is treated as a host with the default port 6379.
+    """
+    nodes = []
+    if not spec:
+        return nodes
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        host, sep, port = item.rpartition(":")
+        if not sep:
+            host, port = item, "6379"
+        nodes.append((host, int(port)))
+    return nodes
+
+
 class RedisClient(object):
     def __init__(self, url: str = "redis://127.0.0.1:6379/0", max_connections: int = 10,
-                 socket_timeout: float = 3.0, socket_connect_timeout: float = 3.0):
+                 socket_timeout: float = 3.0, socket_connect_timeout: float = 3.0,
+                 mode: str = "standalone", password: Optional[str] = None,
+                 sentinels: Optional[str] = None, sentinel_master: Optional[str] = None,
+                 sentinel_password: Optional[str] = None,
+                 cluster_nodes: Optional[str] = None):
+        """Create a Redis client in one of three modes.
+
+          standalone (default): single node via `url` (backward compatible).
+          sentinel: HA via redis Sentinel. `sentinels` is "host:port,host:port",
+            `sentinel_master` is the monitored master name. Passwords are
+            SEPARATE: `password` authenticates to the data master, while
+            `sentinel_password` authenticates to the sentinels themselves.
+          cluster: sharded via RedisCluster. `cluster_nodes` is
+            "host:port,host:port"; `password` authenticates to the nodes.
+
+        Construction never raises on a down backend: failures are logged and
+        operations degrade (reads return None; incr_with_expire raises so
+        rate_limit falls back to its in-memory limiter). `self.client_pool` is
+        set ONLY in standalone mode; use close() for mode-agnostic shutdown.
+        """
         # Non-None timeouts prevent a stalled (but not down) Redis from blocking
         # requests indefinitely.
-        self.client_pool: ConnectionPool = redis.ConnectionPool.from_url(
-            url=url, max_connections=max_connections,
-            socket_timeout=socket_timeout,
-            socket_connect_timeout=socket_connect_timeout,
-        )
-        self.redis_client: Redis = redis.Redis(connection_pool=self.client_pool)
+        self.mode = (mode or "standalone").lower()
+        self.client_pool: Optional[ConnectionPool] = None
+        self.redis_client = None
+        self._sentinel = None
+        self._limit_script = None
         self._connected = False
-        # Only wraps the script; nothing is sent to Redis until it is invoked.
-        self._limit_script = self.redis_client.register_script(_INCR_EXPIRE_SCRIPT)
-        # Test connection lazily - don't block startup
+        common = dict(socket_timeout=socket_timeout,
+                      socket_connect_timeout=socket_connect_timeout)
         try:
-            self.redis_client.ping()
-            self._connected = True
-            logger.info("Redis connection established successfully")
+            if self.mode == "sentinel":
+                from redis.sentinel import Sentinel
+                sentinel_kwargs = {}
+                if sentinel_password:
+                    sentinel_kwargs["password"] = sentinel_password
+                self._sentinel = Sentinel(
+                    _parse_host_port_list(sentinels),
+                    sentinel_kwargs=sentinel_kwargs, **common
+                )
+                # master_for is lazy: the master connection is resolved on first
+                # command, so this does not connect (or raise) here.
+                self.redis_client = self._sentinel.master_for(
+                    sentinel_master, password=password, **common
+                )
+            elif self.mode == "cluster":
+                from redis.cluster import RedisCluster, ClusterNode
+                startup_nodes = [
+                    ClusterNode(h, p)
+                    for h, p in _parse_host_port_list(cluster_nodes)
+                ]
+                # RedisCluster discovers slots eagerly here; a down cluster
+                # raises and is caught below (degrade, don't crash startup).
+                self.redis_client = RedisCluster(
+                    startup_nodes=startup_nodes, password=password, **common
+                )
+            else:
+                self.client_pool = redis.ConnectionPool.from_url(
+                    url=url, max_connections=max_connections, **common
+                )
+                self.redis_client = redis.Redis(connection_pool=self.client_pool)
         except Exception as e:
-            logger.warning(f"Redis not available at startup: {e}. Will retry on first operation.")
+            logger.error(
+                f"Redis {self.mode} client construction failed "
+                f"({type(e).__name__}: {e}); operations will degrade."
+            )
+            self.redis_client = None
+
+        if self.redis_client is not None:
+            # Only wraps the script; nothing is sent to Redis until invoked.
+            # In cluster mode the single-key script runs on the key's slot node.
+            try:
+                self._limit_script = self.redis_client.register_script(_INCR_EXPIRE_SCRIPT)
+            except Exception as e:
+                logger.error(f"Redis register_script failed ({type(e).__name__}: {e})")
+            # Test connection lazily - don't block startup
+            try:
+                self.redis_client.ping()
+                self._connected = True
+                logger.info(f"Redis connection established successfully (mode={self.mode})")
+            except Exception as e:
+                logger.warning(f"Redis not available at startup: {e}. Will retry on first operation.")
 
     def _ensure_connection(self):
         """Ensure Redis connection is available, retry if needed"""
+        if self.redis_client is None:
+            raise ConnectionError("Redis client is not initialized")
         if not self._connected:
             try:
                 self.redis_client.ping()
@@ -48,6 +132,21 @@ class RedisClient(object):
             except Exception as e:
                 logger.error(f"Redis connection failed: {e}")
                 raise
+
+    def close(self):
+        """Mode-agnostic shutdown. standalone has a client_pool to disconnect;
+        sentinel/cluster clients are closed via their own close(). Safe to call
+        when construction failed (everything is None). Never raises."""
+        try:
+            if self.client_pool is not None:
+                self.client_pool.disconnect()
+            elif self.redis_client is not None:
+                # RedisCluster and Sentinel master clients expose close().
+                close = getattr(self.redis_client, "close", None)
+                if close is not None:
+                    close()
+        except Exception as e:
+            logger.error(f"Redis close error ({type(e).__name__}: {e})")
 
     def get(self, key: str) -> Any:
         try:
@@ -83,6 +182,8 @@ class RedisClient(object):
         so the key can never persist without a TTL. Raises on Redis failure.
         """
         self._ensure_connection()
+        if self._limit_script is None:
+            raise RuntimeError("Redis limit script is not registered")
         return self._limit_script(keys=[key], args=[expire_seconds])
 
     def delete(self, key: str):

@@ -19,7 +19,33 @@ class BaseConfig(BaseSettings):
     DATABASE_POOL_SIZE: int = 5
 
     # Redis configuration
+    # REDIS_MODE selects the client topology: standalone | sentinel | cluster.
+    #   standalone (default): single node via REDIS_URL (backward compatible).
+    #   sentinel: REDIS_SENTINELS ("host:port,host:port") + REDIS_SENTINEL_MASTER.
+    #     Passwords are SEPARATE: REDIS_PASSWORD authenticates to the data master,
+    #     REDIS_SENTINEL_PASSWORD authenticates to the sentinels themselves.
+    #   cluster: REDIS_CLUSTER_NODES ("host:port,host:port") + REDIS_PASSWORD.
+    REDIS_MODE: Optional[str] = "standalone"
     REDIS_URL: Optional[str] = "redis://localhost:6379/0"
+    REDIS_PASSWORD: Optional[str] = None
+    REDIS_SENTINELS: Optional[str] = None
+    REDIS_SENTINEL_MASTER: Optional[str] = None
+    REDIS_SENTINEL_PASSWORD: Optional[str] = None
+    REDIS_CLUSTER_NODES: Optional[str] = None
+
+    # etcd configuration (service registry / keepalive / pub-sub via lease+watch).
+    # ETCD_ENABLED defaults False: the client is opt-in and startup is unaffected
+    # until wired in and enabled.
+    ETCD_ENABLED: bool = False
+    ETCD_HOST: Optional[str] = "127.0.0.1"
+    ETCD_PORT: int = 2379
+    ETCD_PROTOCOL: Optional[str] = "http"
+    ETCD_USERNAME: Optional[str] = None
+    ETCD_PASSWORD: Optional[str] = None
+    ETCD_TIMEOUT: Optional[int] = None
+    # Default lease TTL (seconds) for register()/publish(); keepalive refreshes
+    # at roughly TTL/3 so a single missed refresh does not expire the key.
+    ETCD_LEASE_TTL: int = 10
 
     # CORS configuration
     CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]

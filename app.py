@@ -25,6 +25,7 @@ from utils.crypto_tools import AesGcm
 from utils.logger import init_logger, logger
 
 from utils.redis_client import RedisClient
+from utils.etcd_client import EtcdClient
 
 # Number of background task threads started in api_server.thread_run().
 # UPDATE THIS when new background threads are added: each one must be
@@ -136,6 +137,15 @@ async def lifespan(app: FastAPI):
     # Graceful shutdown: tell background threads to stop and wait for them.
     # Runs via uvicorn's lifespan when the server stops (Ctrl+C / SIGTERM).
     Application.global_stop = True
+    # Stop etcd watchers and keepalive threads first (before stop_all_threads).
+    # close() is idempotent and its keepalive threads are also covered by
+    # stop_all_threads below; doing it here lets watchers unwind cleanly while
+    # the thread machinery is still fully up.
+    if Application.etcd_client is not None:
+        try:
+            await asyncio.to_thread(Application.etcd_client.close)
+        except Exception as e:
+            logger.error(f"Error closing etcd client during shutdown: {e}")
     try:
         await asyncio.to_thread(thread_manager.stop_all_threads)
     except Exception as e:
@@ -146,10 +156,12 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(shutdown_database)
     except Exception as e:
         logger.error(f"Error closing database connections during shutdown: {e}")
-    # Disconnect all pooled Redis connections.
+    # Close the Redis client (mode-agnostic: standalone pool, or sentinel/
+    # cluster client). client_pool only exists in standalone mode, so go
+    # through close() instead of touching it directly.
     if Application.redis_client is not None:
         try:
-            await asyncio.to_thread(Application.redis_client.client_pool.disconnect)
+            await asyncio.to_thread(Application.redis_client.close)
         except Exception as e:
             logger.error(f"Error closing Redis connections during shutdown: {e}")
 
@@ -205,6 +217,7 @@ class Application(object):
     config_pass: str = ""
     global_stop: bool = False
     redis_client: Union[RedisClient, None] = None
+    etcd_client: Union[EtcdClient, None] = None
 
     @staticmethod
     def create_app(config_name: str, config_pass: str):
@@ -212,8 +225,28 @@ class Application(object):
         Application.setting = setting
         Application.config_pass = config_pass
         Application.redis_client = RedisClient(
-            url=setting.REDIS_URL, max_connections=10
+            url=setting.REDIS_URL, max_connections=10,
+            mode=getattr(setting, "REDIS_MODE", "standalone") or "standalone",
+            password=setting.REDIS_PASSWORD,
+            sentinels=setting.REDIS_SENTINELS,
+            sentinel_master=setting.REDIS_SENTINEL_MASTER,
+            sentinel_password=setting.REDIS_SENTINEL_PASSWORD,
+            cluster_nodes=setting.REDIS_CLUSTER_NODES,
         )
+
+        # etcd is opt-in (ETCD_ENABLED). Its _connect() never raises, so a down
+        # etcd at startup won't crash the app — operations no-op until it
+        # recovers (mirrors RedisClient's lazy-connection behavior).
+        if getattr(setting, "ETCD_ENABLED", False):
+            Application.etcd_client = EtcdClient(
+                host=setting.ETCD_HOST,
+                port=setting.ETCD_PORT,
+                protocol=setting.ETCD_PROTOCOL,
+                username=setting.ETCD_USERNAME,
+                password=setting.ETCD_PASSWORD,
+                timeout=setting.ETCD_TIMEOUT,
+                default_lease_ttl=setting.ETCD_LEASE_TTL,
+            )
 
         aes_gcm = AesGcm(Application.config_pass.encode("utf-8"))
 
