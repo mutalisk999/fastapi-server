@@ -1,5 +1,7 @@
 # FastAPI Server
 
+> [中文文档](README_CN.md)
+
 A scaffolding project repository for a FastAPI server-side application with authentication, database integration, and background task support.
 
 ## Features
@@ -7,10 +9,11 @@ A scaffolding project repository for a FastAPI server-side application with auth
 - **FastAPI Framework**: Modern, fast (high-performance), web framework for building APIs with Python 3.11+ based on standard Python type hints.
 - **Configuration Management**: Environment-specific configuration (development, testing, production) with encrypted secrets.
 - **Database Integration**: MySQL/PostgreSQL/SQLite database integration with Peewee ORM, connection pooling, and auto-reconnect.
-- **Redis Integration**: Redis client for caching, session management, rate limiting, and token blacklisting.
+- **Redis Integration**: Redis client for caching, session management, rate limiting, and token blacklisting. Supports three topologies: standalone, Sentinel (high-availability failover), and Cluster (sharding).
+- **etcd Integration** (optional): Synchronous etcd client (via `etcd3-py`, HTTP gateway — no grpcio) for service registry, lease keep-alive, and lease+watch-based publish/subscribe. Opt-in via `ETCD_ENABLED`.
 - **Authentication**: JWT (HS256) based authentication with bcrypt password hashing and token blacklist/revocation support.
 - **Encryption**: AES-256-GCM for encrypting sensitive configuration values (database passwords, JWT secrets).
-- **Rate Limiting**: IP-based rate limiting on login endpoint (5 requests/60s by default).
+- **Rate Limiting**: Per-client-IP rate limiting on all auth endpoints (login 5/60s, refresh & logout 10/60s), with Redis backend and in-memory fallback. Reverse-proxy aware via `RATE_LIMIT_TRUSTED_PROXY_HOPS`.
 - **Request Validation**: Pydantic models for request validation.
 - **Logging**: Configurable logging system with file rotation, using proxy pattern for runtime reconfiguration.
 - **CORS Support**: Configurable Cross-Origin Resource Sharing (CORS) middleware.
@@ -27,7 +30,7 @@ fastapi-server/
 ├── services/           # Business logic services (auth, user)
 ├── tests/              # Unit tests
 ├── thread_task/        # Background task management
-├── utils/              # Utility functions (auth, crypto, logger, redis, rate limit, captcha, password, schemas)
+├── utils/              # Utility functions (auth, crypto, logger, redis, etcd, rate limit, captcha, password, schemas)
 ├── logs/               # Application logs (auto-created)
 ├── .env                # Environment selector (USE_CONFIG)
 ├── .env.dev            # Development environment variables
@@ -45,7 +48,8 @@ fastapi-server/
 
 - Python 3.11+
 - MySQL 5.7+
-- Redis (optional, used for rate limiting and token blacklist)
+- Redis (optional, used for rate limiting and token blacklist; supports standalone, Sentinel, and Cluster)
+- etcd 3.x (optional, only when `ETCD_ENABLED=true`)
 
 ### Installation
 
@@ -95,7 +99,33 @@ fastapi-server/
    DATABASE_POOL_SIZE=5
 
    # Redis configuration
+   # REDIS_MODE: standalone (default) | sentinel | cluster
+   REDIS_MODE=standalone
    REDIS_URL=redis://localhost:6379/0
+   # Sentinel mode (REDIS_MODE=sentinel): passwords are SEPARATE —
+   # REDIS_PASSWORD authenticates to the data master, REDIS_SENTINEL_PASSWORD
+   # authenticates to the sentinels themselves.
+   # REDIS_SENTINELS=sentinel1:26379,sentinel2:26379
+   # REDIS_SENTINEL_MASTER=mymaster
+   # REDIS_PASSWORD=<master_password>
+   # REDIS_SENTINEL_PASSWORD=<sentinel_password>
+   # Cluster mode (REDIS_MODE=cluster):
+   # REDIS_CLUSTER_NODES=node1:7000,node2:7001,node3:7002
+   # REDIS_PASSWORD=<cluster_password>
+
+   # etcd configuration (optional, opt-in via ETCD_ENABLED)
+   ETCD_ENABLED=false
+   # ETCD_HOST=127.0.0.1
+   # ETCD_PORT=2379
+   # ETCD_PROTOCOL=http
+   # ETCD_USERNAME=
+   # ETCD_PASSWORD=
+   # ETCD_LEASE_TTL=10
+
+   # Rate limiting: trusted reverse-proxy hops in front of the app.
+   # 0 (default) = directly exposed; X-Forwarded-For is ignored (unforgeable).
+   # N > 0 = take the Nth entry from the right of X-Forwarded-For.
+   RATE_LIMIT_TRUSTED_PROXY_HOPS=0
 
    # CORS configuration
    CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
@@ -127,8 +157,8 @@ fastapi-server/
 |--------|------|------|-------------|
 | GET | `/api/mock/hello` | No | Returns "Hello World!" message |
 | POST | `/api/auth/login` | No | User login, returns JWT token (rate limited: 5 req/min) |
-| POST | `/api/auth/refresh` | No | Refresh JWT token, old token is revoked |
-| POST | `/api/auth/logout` | Bearer | Logout, revokes current token |
+| POST | `/api/auth/refresh` | No | Refresh JWT token, old token is revoked (rate limited: 10 req/min) |
+| POST | `/api/auth/logout` | Bearer | Logout, revokes current token (rate limited: 10 req/min) |
 | GET | `/api/users/{user_id}` | Bearer | Get user information |
 | POST | `/api/users` | Bearer | Create a new user |
 | PUT | `/api/users/{user_id}` | Bearer | Update user information |
@@ -194,6 +224,29 @@ Custom `ReconnectMixinNew` wraps Peewee database drivers to automatically reconn
 ### Background Threads
 
 `ThreadManager` manages named daemon threads with per-thread `_stop_flag` for graceful individual shutdown, plus `Application.global_stop` for full application shutdown.
+
+### Redis Topologies
+
+`RedisClient` supports three modes selected by `REDIS_MODE`:
+
+- **standalone** (default): single node via `REDIS_URL`. Fully backward compatible.
+- **sentinel**: high-availability failover via Redis Sentinel. Set `REDIS_SENTINELS` and `REDIS_SENTINEL_MASTER`. Passwords are **separate**: `REDIS_PASSWORD` for the data master, `REDIS_SENTINEL_PASSWORD` for the sentinels.
+- **cluster**: sharding via `RedisCluster`. Set `REDIS_CLUSTER_NODES`.
+
+Construction never crashes startup on a down backend: failures are logged and operations degrade (reads return `None`; the rate limiter falls back to its in-memory store). Shutdown goes through a mode-agnostic `close()`.
+
+> **Cluster note**: the rate-limit Lua script operates on a single key, so it runs correctly on that key's slot node. Cross-key *global* rate limiting is not possible under Cluster (keys hash to different slots) — each key is limited independently.
+
+### etcd (optional)
+
+`EtcdClient` (opt-in via `ETCD_ENABLED`) is a **synchronous** wrapper over `etcd3-py` using the HTTP gateway (no grpcio dependency). It provides:
+
+- **register(key, value, ttl)** — grant a lease and put a lease-bound key.
+- **keep_alive(lease)** — refresh the lease from a background `NamedThread` (interval ≈ TTL/3).
+- **publish(topic, value, ttl)** — write a unique lease-bound key under a prefix (ephemeral; expires with its lease).
+- **subscribe(prefix, callback)** — watch a prefix and dispatch events to `callback(key, value, event_type)`.
+
+Pub/sub is modeled on **lease + watch**: a message is a `PUT`; its lease expiry surfaces as a `DELETE` event, so subscribers should filter on `event_type == "PUT"`. Delivery is **not** durable — a subscriber that connects after a message's TTL has elapsed will not see it. KeepAlive and watch run on the existing `thread_manager`; shutdown stops watchers and keepalive threads before the global thread stop.
 
 ## Configuration Reference
 
