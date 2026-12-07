@@ -30,6 +30,35 @@ class TestParseHostPortList(unittest.TestCase):
     def test_missing_port_defaults_6379(self):
         self.assertEqual(_parse_host_port_list("justhost"), [("justhost", 6379)])
 
+    def test_bracketed_ipv6_with_port(self):
+        self.assertEqual(_parse_host_port_list("[::1]:6379"), [("::1", 6379)])
+        self.assertEqual(
+            _parse_host_port_list("[2001:db8::1]:7000"),
+            [("2001:db8::1", 7000)],
+        )
+
+    def test_bracketed_ipv6_without_port_defaults_6379(self):
+        self.assertEqual(_parse_host_port_list("[::1]"), [("::1", 6379)])
+
+    def test_bracketed_ipv6_mixed_with_ipv4(self):
+        self.assertEqual(
+            _parse_host_port_list("[::1]:7000, 10.0.0.2:7001"),
+            [("::1", 7000), ("10.0.0.2", 7001)],
+        )
+
+    def test_bare_ipv6_is_rejected(self):
+        # Unbracketed IPv6 is ambiguous (rpartition would mangle it): reject.
+        with self.assertRaises(ValueError):
+            _parse_host_port_list("::1")
+        with self.assertRaises(ValueError):
+            _parse_host_port_list("2001:db8::1")
+
+    def test_malformed_bracket_rejected(self):
+        with self.assertRaises(ValueError):
+            _parse_host_port_list("[::1:6379")
+        with self.assertRaises(ValueError):
+            _parse_host_port_list("[::1]garbage")
+
 
 class TestStandaloneMode(unittest.TestCase):
     """Backward-compatible default path. redis-py objects don't connect until a

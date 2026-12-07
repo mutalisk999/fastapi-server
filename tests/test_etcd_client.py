@@ -58,6 +58,7 @@ class _FakeClient:
         self.leases = []
         self.last_watcher = None
         self.watcher_args = None
+        self.all_watchers = []
 
     def Lease(self, ttl, ID=0, new=True):
         lease = _FakeLease(ttl)
@@ -70,6 +71,7 @@ class _FakeClient:
     def Watcher(self, key=None, prefix=None, **kwargs):
         self.watcher_args = {"key": key, "prefix": prefix}
         self.last_watcher = _FakeWatcher()
+        self.all_watchers.append(self.last_watcher)
         return self.last_watcher
 
 
@@ -165,6 +167,32 @@ class TestEtcdKeepAlive(unittest.TestCase):
         )
         self.assertEqual(lease.refresh_calls, 2)
 
+    def test_duplicate_keepalive_is_idempotent(self):
+        """keep_alive on the same lease twice must not start a second thread,
+        and must return the SAME thread id (not a misleading None)."""
+        import utils.etcd_client as ec
+        starts = []
+
+        def fake_start(tid, name, fn, args):
+            # Mimic thread_manager: reject duplicate ids like the real one does.
+            if tid in starts:
+                return False
+            starts.append(tid)
+            return True
+
+        orig = ec.thread_manager.start_thread
+        ec.thread_manager.start_thread = fake_start
+        try:
+            lease = _FakeLease(ttl=9)
+            tid1 = self.etcd.keep_alive(lease)
+            tid2 = self.etcd.keep_alive(lease)
+        finally:
+            ec.thread_manager.start_thread = orig
+        self.assertIsNotNone(tid1)
+        self.assertEqual(tid1, tid2, "same lease returns same keepalive id")
+        self.assertEqual(starts.count(tid1), 1, "thread started exactly once")
+        self.assertEqual(self.etcd._keepalive_thread_ids.count(tid1), 1)
+
 
 class TestEtcdSubscribe(unittest.TestCase):
     def setUp(self):
@@ -194,6 +222,23 @@ class TestEtcdSubscribe(unittest.TestCase):
         self.etcd.subscribe("events/", boom)
         # must not raise out of the dispatcher
         self.fake.last_watcher.fire(_Event("k", "v", "PUT"))
+
+    def test_resubscribe_same_prefix_stops_previous_watcher(self):
+        """Re-subscribing a prefix must stop the previous watcher, otherwise
+        its daemon thread + watch stream leak (close() only sees the last)."""
+        w1 = self.etcd.subscribe("events/", lambda *a: None)
+        w2 = self.etcd.subscribe("events/", lambda *a: None)
+        self.assertIsNot(w1, w2)
+        self.assertTrue(w1.stopped, "previous watcher must be stopped on overwrite")
+        self.assertFalse(w2.stopped, "current watcher stays active")
+        self.assertEqual(len(self.etcd._watchers), 1)
+        self.assertIs(self.etcd._watchers["events/"], w2)
+
+    def test_close_stops_current_watcher(self):
+        w = self.etcd.subscribe("events/", lambda *a: None)
+        self.etcd.close()
+        self.assertTrue(w.stopped)
+        self.assertEqual(len(self.etcd._watchers), 0)
 
 
 class TestExtractEvent(unittest.TestCase):

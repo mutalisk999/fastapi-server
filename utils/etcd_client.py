@@ -82,8 +82,14 @@ class EtcdClient(object):
     # ------------------------------------------------------------------ core
 
     def register(self, key: str, value: str, ttl: Optional[int] = None):
-        """Grant a lease and put a lease-bound key. Returns the lease (whose
-        .ID is needed for keep_alive) or None on failure."""
+        """Grant a lease and put a lease-bound key.
+
+        Returns the lease (whose .ID is needed for keep_alive) or None on
+        failure. NOTE: this does NOT keep the lease alive — the key expires
+        `ttl` seconds after the last refresh. For a durable registration the
+        caller MUST pass the returned lease to keep_alive(); otherwise the key
+        vanishes when the lease's TTL elapses.
+        """
         if not self._client:
             logger.error("Etcd register skipped: no client")
             return None
@@ -131,6 +137,14 @@ class EtcdClient(object):
         if interval is None:
             interval = max(1, int(ttl) // 3)
         thread_id = f"etcd_keepalive_{getattr(lease, 'ID', id(lease))}"
+        # Already keeping this lease alive: start_thread would reject the
+        # duplicate id and return False. Treat that as success (the keepalive
+        # IS running) and return the existing id, instead of a misleading None
+        # that looks like a failure to the caller.
+        if thread_id in self._keepalive_thread_ids:
+            logger.info(f"Etcd lease {getattr(lease, 'ID', '?')} is already "
+                        f"being kept alive (thread {thread_id})")
+            return thread_id
         ok = thread_manager.start_thread(
             thread_id,
             f"etcd-keepalive-{getattr(lease, 'ID', '?')}",
@@ -162,6 +176,16 @@ class EtcdClient(object):
 
             watcher.onEvent(_dispatch)
             watcher.runDaemon()
+            # Stop any existing watcher on this prefix before overwriting it in
+            # the dict, otherwise its daemon thread + watch stream leak forever
+            # (close() only ever sees the LAST watcher stored per prefix).
+            old = self._watchers.get(prefix)
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception as e:
+                    logger.error(f"Etcd stop previous watcher failed for "
+                                 f"prefix={prefix} ({type(e).__name__}: {e})")
             self._watchers[prefix] = watcher
             logger.info(f"Etcd subscribed to prefix={prefix}")
             return watcher

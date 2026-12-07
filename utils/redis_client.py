@@ -20,7 +20,14 @@ return count
 def _parse_host_port_list(spec: Optional[str]):
     """Parse "host:port,host:port" into [(host, port), ...]. None/empty -> [].
 
-    An entry without a colon is treated as a host with the default port 6379.
+    An entry without a port is treated as a host with the default port 6379.
+
+    IPv6 must be bracketed so the address colons are not confused with the
+    host/port separator: "[::1]:6379" -> ("::1", 6379), "[::1]" -> ("::1",
+    6379). A bare (unbracketed) IPv6 like "::1" is ambiguous — rpartition on
+    ":" would mangle it — so entries with multiple colons and no brackets are
+    rejected with a clear error rather than silently connecting to the wrong
+    address.
     """
     nodes = []
     if not spec:
@@ -29,9 +36,28 @@ def _parse_host_port_list(spec: Optional[str]):
         item = item.strip()
         if not item:
             continue
-        host, sep, port = item.rpartition(":")
-        if not sep:
-            host, port = item, "6379"
+        if item.startswith("["):
+            # Bracketed IPv6: "[addr]" or "[addr]:port".
+            close = item.find("]")
+            if close == -1:
+                raise ValueError(f"Malformed bracketed address (no closing ']'): {item!r}")
+            host = item[1:close]
+            rest = item[close + 1:]
+            if rest.startswith(":"):
+                port = rest[1:]
+            elif rest == "":
+                port = "6379"
+            else:
+                raise ValueError(f"Malformed address after ']': {item!r}")
+        elif item.count(":") > 1:
+            # Bare multi-colon = unbracketed IPv6: ambiguous, reject explicitly.
+            raise ValueError(
+                f"Unbracketed IPv6 address {item!r}; wrap it as '[{item}]:port'"
+            )
+        else:
+            host, sep, port = item.rpartition(":")
+            if not sep:
+                host, port = item, "6379"
         nodes.append((host, int(port)))
     return nodes
 

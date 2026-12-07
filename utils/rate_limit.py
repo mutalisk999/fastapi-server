@@ -20,7 +20,14 @@ def _resolve_trusted_proxy_hops(override: Optional[int]) -> int:
         from app import Application
         hops = getattr(Application.setting, "RATE_LIMIT_TRUSTED_PROXY_HOPS", 0)
         return int(hops) if hops else 0
-    except Exception:
+    except Exception as e:
+        # App not built yet (unit tests) or setting unreadable: default to the
+        # safe 0-hops behaviour (ignore XFF). Logged at debug so a genuine
+        # misconfiguration is still discoverable without noising up the logs.
+        logger.debug(
+            f"Could not read RATE_LIMIT_TRUSTED_PROXY_HOPS, defaulting to 0 "
+            f"({type(e).__name__}: {e})"
+        )
         return 0
 
 
